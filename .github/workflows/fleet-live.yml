@@ -177,6 +177,8 @@ jobs:
           OC_STALL_MS: "330000"
           OC_TIMEOUT_MS: "300000"
           OC_MAX_REQ_PER_CHILD: "120"
+          OC_CLIENT_SYSTEM_MODE: "replace"
+          OC_CLIENT_SYSTEM_REPLACEMENT: ""
         run: |
           cd fleet
           setsid node server.mjs > gateway.log 2>&1 < /dev/null &
