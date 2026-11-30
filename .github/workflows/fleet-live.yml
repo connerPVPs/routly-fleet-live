@@ -53,24 +53,24 @@ jobs:
           echo
           head -20 master.log
 
-      - name: Expose master via localhost.run
+      - name: Expose master via Pinggy
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           URL=""
           for i in $(seq 1 30); do
-            if ! pgrep -f 'ssh .* -R 80:localhost:8443 nokey@localhost\.run' >/dev/null; then
-              nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-                -N -R 80:localhost:8443 nokey@localhost.run > /tmp/lhr.log 2>&1 &
+            if ! pgrep -f 'ssh .* -R0:localhost:8443 a.pinggy.io' >/dev/null; then
+              nohup ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
+                -N -R0:localhost:8443 a.pinggy.io > /tmp/pinggy.log 2>&1 &
             fi
             sleep 2
-            URL=$(grep -oE 'https://[a-z0-9.-]+\.lhr\.life' /tmp/lhr.log | head -n1 || true)
+            URL=$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|pinggy-free\.link)' /tmp/pinggy.log | head -n1 || true)
             [ -n "$URL" ] && break
           done
-          [ -n "$URL" ] || { cat /tmp/lhr.log; exit 1; }
+          [ -n "$URL" ] || { cat /tmp/pinggy.log; exit 1; }
           echo "$URL" > /tmp/master-url
-          echo "master localhost.run URL: $URL"
+          echo "master Pinggy URL: $URL"
           echo "MASTER_TUNNEL_URL=$URL" >> "$GITHUB_ENV"
           python3 fleet/publish-tunnel.py "$URL"
           curl -fsS --max-time 10 -X POST "$PUBLIC_BASE/__fleet/upstream" \
@@ -78,7 +78,7 @@ jobs:
             -d "{\"upstream\":\"$URL\"}" || true
           for i in $(seq 1 30); do
             curl -fsS --max-time 10 "$URL/api/stats" >/dev/null 2>&1 && break
-            echo "waiting for localhost.run readiness ($i/30)"
+            echo "waiting for Pinggy readiness ($i/30)"
             sleep 3
           done
           curl -fsS --max-time 30 "$URL/api/stats"
@@ -103,15 +103,15 @@ jobs:
             URL=$(cat /tmp/master-url 2>/dev/null || true)
             if [ -z "$URL" ] || ! curl -fsS --max-time 5 "$URL/api/stats" >/dev/null 2>&1; then
               echo "master tunnel down; restarting"
-              pkill -f 'ssh .* -R 80:localhost:8443 nokey@localhost\.run' 2>/dev/null || true
+              pkill -f 'ssh .* -R0:localhost:8443 a.pinggy.io' 2>/dev/null || true
               sleep 2
-              nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-                -N -R 80:localhost:8443 nokey@localhost.run > /tmp/lhr.log 2>&1 &
+              nohup ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
+                -N -R0:localhost:8443 a.pinggy.io > /tmp/pinggy.log 2>&1 &
               URL=""
               for i in $(seq 1 30); do
                 sleep 2
-                URL=$(grep -oE 'https://[a-z0-9.-]+\.lhr\.life' /tmp/lhr.log | head -n1 || true)
+                URL=$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|pinggy-free\.link)' /tmp/pinggy.log | head -n1 || true)
                 [ -n "$URL" ] && break
               done
               if [ -n "$URL" ]; then
@@ -190,21 +190,21 @@ jobs:
           echo
           head -20 gateway.log
 
-      - name: Expose worker via localhost.run
+      - name: Expose worker via Pinggy
         id: expose
         run: |
           URL=""
           for i in $(seq 1 30); do
-            if ! pgrep -f 'ssh .* -R 80:localhost:8787 nokey@localhost\.run' >/dev/null; then
-              nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-                -N -R 80:localhost:8787 nokey@localhost.run > /tmp/lhr.log 2>&1 &
+            if ! pgrep -f 'ssh .* -R0:localhost:8787 a.pinggy.io' >/dev/null; then
+              nohup ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
+                -N -R0:localhost:8787 a.pinggy.io > /tmp/pinggy.log 2>&1 &
             fi
             sleep 2
-            URL=$(grep -oE 'https://[a-z0-9.-]+\.lhr\.life' /tmp/lhr.log | head -n1 || true)
+            URL=$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|pinggy-free\.link)' /tmp/pinggy.log | head -n1 || true)
             [ -n "$URL" ] && break
           done
-          [ -n "$URL" ] || { cat /tmp/lhr.log; exit 1; }
+          [ -n "$URL" ] || { cat /tmp/pinggy.log; exit 1; }
           echo "$URL" > /tmp/worker-url
           echo "node_url=$URL" >> "$GITHUB_OUTPUT"
           echo "worker public URL: $URL"
@@ -239,15 +239,15 @@ jobs:
             URL=$(cat /tmp/worker-url 2>/dev/null || true)
             if [ -z "$URL" ] || ! curl -fsS --max-time 5 "$URL/health" >/dev/null 2>&1; then
               echo "worker tunnel down; re-exposing"
-              pkill -f 'ssh .* -R 80:localhost:8787 nokey@localhost\.run' 2>/dev/null || true
+              pkill -f 'ssh .* -R0:localhost:8787 a.pinggy.io' 2>/dev/null || true
               sleep 2
-              nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-                -N -R 80:localhost:8787 nokey@localhost.run > /tmp/lhr.log 2>&1 &
+              nohup ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
+                -N -R0:localhost:8787 a.pinggy.io > /tmp/pinggy.log 2>&1 &
               URL=""
               for i in $(seq 1 30); do
                 sleep 2
-                URL=$(grep -oE 'https://[a-z0-9.-]+\.lhr\.life' /tmp/lhr.log | head -n1 || true)
+                URL=$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|pinggy-free\.link)' /tmp/pinggy.log | head -n1 || true)
                 [ -n "$URL" ] && break
               done
               if [ -n "$URL" ]; then
