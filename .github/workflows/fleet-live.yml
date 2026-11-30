@@ -9,16 +9,17 @@ on:
         required: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: fleet-live
   cancel-in-progress: false
 
 env:
-  MASTER_URL: "http://bore.pub:20003"
+  MASTER_URL: "https://4001-agq4alrarlf6s6xhwpxatcx63y.instabox.tech"
   PUBLIC_BASE: "https://4001-agq4alrarlf6s6xhwpxatcx63y.instabox.tech"
   OC_VERSION: "1.19.6"
+  FLEET_TOKEN: "ocfleet-2026-shared"
 
 jobs:
   master:
@@ -52,29 +53,37 @@ jobs:
           echo
           head -20 master.log
 
-      - name: Install bore
+      - name: Install cloudflared
         run: |
           mkdir -p "$HOME/bin"
           curl -fsSL --retry 3 --retry-delay 2 \
-            https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz \
-            | tar -xz -C "$HOME/bin" bore
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-          "$HOME/bin/bore" --version
+            -o "$HOME/bin/cloudflared" \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x "$HOME/bin/cloudflared"
+          "$HOME/bin/cloudflared" --version
 
-      - name: Expose master on stable bore port 20003
+      - name: Expose master via Cloudflare tunnel
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          for i in $(seq 1 15); do
-            nohup bore local 8443 --to bore.pub --port 20003 > /tmp/bore.log 2>&1 &
-            sleep 3
-            if grep -q 'bore\.pub:20003' /tmp/bore.log; then
-              echo "master public tunnel: http://bore.pub:20003"
-              break
+          CF="$HOME/bin/cloudflared"
+          URL=""
+          for i in $(seq 1 30); do
+            if ! pgrep -f 'cloudflared tunnel --url' >/dev/null; then
+              nohup "$CF" tunnel --url http://127.0.0.1:8443 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
             fi
-            pkill -x bore 2>/dev/null || true
             sleep 2
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
+            [ -n "$URL" ] && break
           done
-          grep -q 'bore\.pub:20003' /tmp/bore.log || { cat /tmp/bore.log; exit 1; }
-          curl -fsS --max-time 30 "$MASTER_URL/api/stats"
+          [ -n "$URL" ] || { cat /tmp/cloudflared.log; exit 1; }
+          echo "master cloudflare URL: $URL"
+          echo "MASTER_TUNNEL_URL=$URL" >> "$GITHUB_ENV"
+          python3 fleet/publish-tunnel.py "$URL"
+          curl -fsS --max-time 10 -X POST "$PUBLIC_BASE/__fleet/upstream" \
+            -H "x-fleet-token: $FLEET_TOKEN" -H 'content-type: application/json' \
+            -d "{\"upstream\":\"$URL\"}" || true
+          curl -fsS --max-time 30 "$URL/api/stats"
 
       - name: Verify Instabox public entrypoint
         run: |
@@ -89,17 +98,25 @@ jobs:
           echo "model endpoint: $PUBLIC_BASE/v1"
 
       - name: Stay alive + tunnel watchdog
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           while [ "$(date +%s)" -lt "$FLEET_END_AT" ]; do
-            if ! timeout 5 bash -c '</dev/tcp/bore.pub/20003'; then
-              echo "master bore tunnel down; restarting"
-              pkill -x bore 2>/dev/null || true
-              sleep 2
-              nohup bore local 8443 --to bore.pub --port 20003 >> /tmp/bore.log 2>&1 &
-              for i in $(seq 1 15); do
+            if ! pgrep -f 'cloudflared tunnel --url' >/dev/null; then
+              echo "master cloudflared down; restarting"
+              nohup "$HOME/bin/cloudflared" tunnel --url http://127.0.0.1:8443 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+              URL=""
+              for i in $(seq 1 30); do
                 sleep 2
-                timeout 5 bash -c '</dev/tcp/bore.pub/20003' && break
+                URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
+                [ -n "$URL" ] && break
               done
+              if [ -n "$URL" ]; then
+                python3 fleet/publish-tunnel.py "$URL"
+                curl -fsS --max-time 10 -X POST "$PUBLIC_BASE/__fleet/upstream" \
+                  -H "x-fleet-token: $FLEET_TOKEN" -H 'content-type: application/json' \
+                  -d "{\"upstream\":\"$URL\"}" || true
+              fi
             fi
             sleep 30
           done
@@ -143,14 +160,14 @@ jobs:
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
           "$HOME/.opencode/bin/opencode" --version
 
-      - name: Install bore
+      - name: Install cloudflared
         run: |
           mkdir -p "$HOME/bin"
           curl -fsSL --retry 3 --retry-delay 2 \
-            https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz \
-            | tar -xz -C "$HOME/bin" bore
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-          "$HOME/bin/bore" --version
+            -o "$HOME/bin/cloudflared" \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x "$HOME/bin/cloudflared"
+          "$HOME/bin/cloudflared" --version
 
       - name: Start gateway pool
         env:
@@ -171,21 +188,23 @@ jobs:
           echo
           head -20 gateway.log
 
-      - name: Expose worker via bore
+      - name: Expose worker via Cloudflare tunnel
         id: expose
         run: |
-          for i in $(seq 1 15); do
-            nohup bore local 8787 --to bore.pub > /tmp/bore.log 2>&1 &
-            sleep 3
-            PORT=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -n1 | cut -d: -f2 || true)
-            [ -n "$PORT" ] && break
-            pkill -x bore 2>/dev/null || true
-            sleep 1
+          CF="$HOME/bin/cloudflared"
+          URL=""
+          for i in $(seq 1 30); do
+            if ! pgrep -f 'cloudflared tunnel --url' >/dev/null; then
+              nohup "$CF" tunnel --url http://127.0.0.1:8787 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+            fi
+            sleep 2
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
+            [ -n "$URL" ] && break
           done
-          [ -n "${PORT:-}" ] || { cat /tmp/bore.log; exit 1; }
-          echo "$PORT" > /tmp/worker-port
-          echo "node_url=http://bore.pub:$PORT" >> "$GITHUB_OUTPUT"
-          echo "worker public URL: http://bore.pub:$PORT"
+          [ -n "$URL" ] || { cat /tmp/cloudflared.log; exit 1; }
+          echo "$URL" > /tmp/worker-url
+          echo "node_url=$URL" >> "$GITHUB_OUTPUT"
+          echo "worker public URL: $URL"
 
       - name: Wait for master
         run: |
@@ -214,23 +233,24 @@ jobs:
           NODE_ID: node-${{ matrix.node }}
         run: |
           while [ "$(date +%s)" -lt "$NODE_END_AT" ]; do
-            PORT=$(cat /tmp/worker-port 2>/dev/null || true)
-            if [ -z "$PORT" ] || ! timeout 5 bash -c "</dev/tcp/bore.pub/$PORT"; then
-              echo "worker bore tunnel down; re-exposing"
-              pkill -x bore 2>/dev/null || true
+            URL=$(cat /tmp/worker-url 2>/dev/null || true)
+            if [ -z "$URL" ] || ! curl -fsS --max-time 5 "$URL/health" >/dev/null 2>&1; then
+              echo "worker tunnel down; re-exposing"
+              pkill -f 'cloudflared tunnel --url' 2>/dev/null || true
               sleep 2
-              nohup bore local 8787 --to bore.pub > /tmp/bore.log 2>&1 &
-              for i in $(seq 1 20); do
+              nohup "$HOME/bin/cloudflared" tunnel --url http://127.0.0.1:8787 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+              URL=""
+              for i in $(seq 1 30); do
                 sleep 2
-                PORT=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -n1 | cut -d: -f2 || true)
-                [ -n "$PORT" ] && break
+                URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
+                [ -n "$URL" ] && break
               done
-              if [ -n "$PORT" ]; then
-                echo "$PORT" > /tmp/worker-port
+              if [ -n "$URL" ]; then
+                echo "$URL" > /tmp/worker-url
                 if [ -f /tmp/agent.pid ]; then kill "$(cat /tmp/agent.pid)" 2>/dev/null || true; fi
-                NODE_PUBLIC_URL="http://bore.pub:$PORT" setsid node fleet/node-agent.mjs > agent.log 2>&1 < /dev/null &
+                NODE_PUBLIC_URL="$URL" setsid node fleet/node-agent.mjs > agent.log 2>&1 < /dev/null &
                 echo $! > /tmp/agent.pid
-                echo "new worker URL: http://bore.pub:$PORT"
+                echo "new worker URL: $URL"
               else
                 echo "worker re-expose failed"
               fi
