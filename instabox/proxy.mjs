@@ -2,27 +2,7 @@ import http from "node:http";
 import https from "node:https";
 
 const PORT = Number(process.env.PORT || 4001);
-const CONFIG_URL = process.env.CONFIG_URL || "https://raw.githubusercontent.com/connerPVPs/routly-fleet-live/main/fleet-tunnel.json";
 let upstream = new URL(process.env.UPSTREAM || "https://example.invalid");
-
-async function refreshUpstream() {
-  try {
-    const url = `${CONFIG_URL}${CONFIG_URL.includes("?") ? "&" : "?"}t=${Date.now()}`;
-    const r = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(8000) });
-    if (!r.ok) return;
-    const j = await r.json();
-    if (!j.upstream) return;
-    const next = new URL(j.upstream);
-    if (next.href !== upstream.href) {
-      upstream = next;
-      console.log(`instabox upstream -> ${upstream.href}`);
-    }
-  } catch (e) {
-    console.error(`upstream refresh failed: ${String(e).slice(0, 120)}`);
-  }
-}
-refreshUpstream();
-setInterval(refreshUpstream, 15000).unref();
 
 const TUNNEL_TOKEN = process.env.TUNNEL_TOKEN || "ocfleet-2026-shared";
 
