@@ -19,6 +19,7 @@ const server = http.createServer((req, res) => {
     },
     (up) => {
       res.writeHead(up.statusCode || 502, up.headers);
+      if (res.flushHeaders) res.flushHeaders();
       up.pipe(res);
     },
   );
