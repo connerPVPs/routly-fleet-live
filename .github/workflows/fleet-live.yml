@@ -88,10 +88,21 @@ jobs:
           echo "public base: $PUBLIC_BASE"
           echo "model endpoint: $PUBLIC_BASE/v1"
 
-      - name: Stay alive
+      - name: Stay alive + tunnel watchdog
         run: |
-          LEFT=$(( FLEET_END_AT - $(date +%s) - 45 ))
-          [ "$LEFT" -gt 0 ] && sleep "$LEFT" || true
+          while [ "$(date +%s)" -lt "$FLEET_END_AT" ]; do
+            if ! timeout 5 bash -c '</dev/tcp/bore.pub/20003'; then
+              echo "master bore tunnel down; restarting"
+              pkill -x bore 2>/dev/null || true
+              sleep 2
+              nohup bore local 8443 --to bore.pub --port 20003 >> /tmp/bore.log 2>&1 &
+              for i in $(seq 1 15); do
+                sleep 2
+                timeout 5 bash -c '</dev/tcp/bore.pub/20003' && break
+              done
+            fi
+            sleep 30
+          done
           echo "master window ended"
 
       - name: Master log
@@ -172,6 +183,7 @@ jobs:
             sleep 1
           done
           [ -n "${PORT:-}" ] || { cat /tmp/bore.log; exit 1; }
+          echo "$PORT" > /tmp/worker-port
           echo "node_url=http://bore.pub:$PORT" >> "$GITHUB_OUTPUT"
           echo "worker public URL: http://bore.pub:$PORT"
 
@@ -192,19 +204,39 @@ jobs:
           NODE_PUBLIC_URL: ${{ steps.expose.outputs.node_url }}
         run: |
           setsid node fleet/node-agent.mjs > agent.log 2>&1 < /dev/null &
+          echo $! > /tmp/agent.pid
           sleep 5
           cat agent.log
 
-      - name: Stay alive
+      - name: Stay alive + tunnel watchdog
+        env:
+          MASTER_URL: ${{ env.MASTER_URL }}
+          NODE_ID: node-${{ matrix.node }}
         run: |
-          LEFT=$(( NODE_END_AT - $(date +%s) - 240 ))
-          if [ "$LEFT" -gt 0 ]; then
-            while [ "$LEFT" -gt 0 ]; do
-              sleep 30 &
-              wait $! 2>/dev/null || true
-              LEFT=$(( NODE_END_AT - $(date +%s) - 240 ))
-            done
-          fi
+          while [ "$(date +%s)" -lt "$NODE_END_AT" ]; do
+            PORT=$(cat /tmp/worker-port 2>/dev/null || true)
+            if [ -z "$PORT" ] || ! timeout 5 bash -c "</dev/tcp/bore.pub/$PORT"; then
+              echo "worker bore tunnel down; re-exposing"
+              pkill -x bore 2>/dev/null || true
+              sleep 2
+              nohup bore local 8787 --to bore.pub > /tmp/bore.log 2>&1 &
+              for i in $(seq 1 20); do
+                sleep 2
+                PORT=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -n1 | cut -d: -f2 || true)
+                [ -n "$PORT" ] && break
+              done
+              if [ -n "$PORT" ]; then
+                echo "$PORT" > /tmp/worker-port
+                if [ -f /tmp/agent.pid ]; then kill "$(cat /tmp/agent.pid)" 2>/dev/null || true; fi
+                NODE_PUBLIC_URL="http://bore.pub:$PORT" setsid node fleet/node-agent.mjs > agent.log 2>&1 < /dev/null &
+                echo $! > /tmp/agent.pid
+                echo "new worker URL: http://bore.pub:$PORT"
+              else
+                echo "worker re-expose failed"
+              fi
+            fi
+            sleep 30
+          done
           echo "worker window ended"
 
       - name: Worker log
