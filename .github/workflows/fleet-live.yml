@@ -83,6 +83,11 @@ jobs:
           curl -fsS --max-time 10 -X POST "$PUBLIC_BASE/__fleet/upstream" \
             -H "x-fleet-token: $FLEET_TOKEN" -H 'content-type: application/json' \
             -d "{\"upstream\":\"$URL\"}" || true
+          for i in $(seq 1 30); do
+            curl -fsS --max-time 10 "$URL/api/stats" >/dev/null 2>&1 && break
+            echo "waiting for Cloudflare DNS/readiness ($i/30)"
+            sleep 3
+          done
           curl -fsS --max-time 30 "$URL/api/stats"
 
       - name: Verify Instabox public entrypoint
