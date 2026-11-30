@@ -53,32 +53,45 @@ jobs:
           echo
           head -20 master.log
 
-      - name: Expose master via Pinggy
+      - name: Install cloudflared
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "$HOME/bin/cloudflared" \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x "$HOME/bin/cloudflared"
+          "$HOME/bin/cloudflared" --version
+
+      - name: Expose master via Cloudflare QUIC tunnel
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          CF="$HOME/bin/cloudflared"
           URL=""
-          for i in $(seq 1 30); do
-            if ! pgrep -f 'ssh .* -R0:localhost:8443 a.pinggy.io' >/dev/null; then
-              nohup ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
-                -N -R0:localhost:8443 a.pinggy.io > /tmp/pinggy.log 2>&1 &
+          for i in $(seq 1 60); do
+            if ! pgrep -f 'cloudflared tunnel --url http://127.0.0.1:8443' >/dev/null; then
+              nohup "$CF" tunnel --url http://127.0.0.1:8443 --no-autoupdate --protocol quic > /tmp/cloudflared.log 2>&1 &
             fi
             sleep 2
-            URL=$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|pinggy-free\.link)' /tmp/pinggy.log | head -n1 || true)
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
             [ -n "$URL" ] && break
+            if grep -q '429' /tmp/cloudflared.log; then
+              echo "quick tunnel rate limited; waiting"
+              pkill -f 'cloudflared tunnel --url http://127.0.0.1:8443' 2>/dev/null || true
+              sleep 30
+            fi
           done
-          [ -n "$URL" ] || { cat /tmp/pinggy.log; exit 1; }
+          [ -n "$URL" ] || { cat /tmp/cloudflared.log; exit 1; }
           echo "$URL" > /tmp/master-url
-          echo "master Pinggy URL: $URL"
+          echo "master Cloudflare URL: $URL"
           echo "MASTER_TUNNEL_URL=$URL" >> "$GITHUB_ENV"
-          python3 fleet/publish-tunnel.py "$URL"
+          python3 fleet/publish-tunnel.py "$URL" || true
           curl -fsS --max-time 10 -X POST "$PUBLIC_BASE/__fleet/upstream" \
             -H "x-fleet-token: $FLEET_TOKEN" -H 'content-type: application/json' \
             -d "{\"upstream\":\"$URL\"}" || true
           for i in $(seq 1 30); do
             curl -fsS --max-time 10 "$URL/api/stats" >/dev/null 2>&1 && break
-            echo "waiting for Pinggy readiness ($i/30)"
+            echo "waiting for Cloudflare readiness ($i/30)"
             sleep 3
           done
           curl -fsS --max-time 30 "$URL/api/stats"
@@ -103,20 +116,18 @@ jobs:
             URL=$(cat /tmp/master-url 2>/dev/null || true)
             if [ -z "$URL" ] || ! curl -fsS --max-time 5 "$URL/api/stats" >/dev/null 2>&1; then
               echo "master tunnel down; restarting"
-              pkill -f 'ssh .* -R0:localhost:8443 a.pinggy.io' 2>/dev/null || true
+              pkill -f 'cloudflared tunnel --url http://127.0.0.1:8443' 2>/dev/null || true
               sleep 2
-              nohup ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
-                -N -R0:localhost:8443 a.pinggy.io > /tmp/pinggy.log 2>&1 &
+              nohup "$HOME/bin/cloudflared" tunnel --url http://127.0.0.1:8443 --no-autoupdate --protocol quic > /tmp/cloudflared.log 2>&1 &
               URL=""
               for i in $(seq 1 30); do
                 sleep 2
-                URL=$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|pinggy-free\.link)' /tmp/pinggy.log | head -n1 || true)
+                URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
                 [ -n "$URL" ] && break
               done
               if [ -n "$URL" ]; then
                 echo "$URL" > /tmp/master-url
-                python3 fleet/publish-tunnel.py "$URL"
+                python3 fleet/publish-tunnel.py "$URL" || true
                 curl -fsS --max-time 10 -X POST "$PUBLIC_BASE/__fleet/upstream" \
                   -H "x-fleet-token: $FLEET_TOKEN" -H 'content-type: application/json' \
                   -d "{\"upstream\":\"$URL\"}" || true
@@ -188,23 +199,36 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8787/health
           echo
-          head -20 gateway.log
 
-      - name: Expose worker via Pinggy
+      - name: Install cloudflared
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "$HOME/bin/cloudflared" \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x "$HOME/bin/cloudflared"
+          "$HOME/bin/cloudflared" --version
+
+      - name: Expose worker via Cloudflare QUIC tunnel
         id: expose
         run: |
+          sleep $(( ${{ matrix.node }} * 60 ))
+          CF="$HOME/bin/cloudflared"
           URL=""
-          for i in $(seq 1 30); do
-            if ! pgrep -f 'ssh .* -R0:localhost:8787 a.pinggy.io' >/dev/null; then
-              nohup ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
-                -N -R0:localhost:8787 a.pinggy.io > /tmp/pinggy.log 2>&1 &
+          for i in $(seq 1 90); do
+            if ! pgrep -f 'cloudflared tunnel --url http://127.0.0.1:8787' >/dev/null; then
+              nohup "$CF" tunnel --url http://127.0.0.1:8787 --no-autoupdate --protocol quic > /tmp/cloudflared.log 2>&1 &
             fi
             sleep 2
-            URL=$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|pinggy-free\.link)' /tmp/pinggy.log | head -n1 || true)
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
             [ -n "$URL" ] && break
+            if grep -q '429' /tmp/cloudflared.log; then
+              echo "quick tunnel rate limited; waiting"
+              pkill -f 'cloudflared tunnel --url http://127.0.0.1:8787' 2>/dev/null || true
+              sleep 30
+            fi
           done
-          [ -n "$URL" ] || { cat /tmp/pinggy.log; exit 1; }
+          [ -n "$URL" ] || { cat /tmp/cloudflared.log; exit 1; }
           echo "$URL" > /tmp/worker-url
           echo "node_url=$URL" >> "$GITHUB_OUTPUT"
           echo "worker public URL: $URL"
@@ -213,9 +237,8 @@ jobs:
         run: |
           for i in $(seq 1 60); do
             CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$MASTER_URL/api/stats" || echo 000)
-            echo "master probe: HTTP $CODE"
             [ "$CODE" = "200" ] && break
-            sleep 3
+            sleep 5
           done
           [ "$CODE" = "200" ] || { echo "::error::master did not become reachable"; exit 1; }
 
@@ -239,15 +262,13 @@ jobs:
             URL=$(cat /tmp/worker-url 2>/dev/null || true)
             if [ -z "$URL" ] || ! curl -fsS --max-time 5 "$URL/health" >/dev/null 2>&1; then
               echo "worker tunnel down; re-exposing"
-              pkill -f 'ssh .* -R0:localhost:8787 a.pinggy.io' 2>/dev/null || true
+              pkill -f 'cloudflared tunnel --url http://127.0.0.1:8787' 2>/dev/null || true
               sleep 2
-              nohup ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
-                -N -R0:localhost:8787 a.pinggy.io > /tmp/pinggy.log 2>&1 &
+              nohup "$HOME/bin/cloudflared" tunnel --url http://127.0.0.1:8787 --no-autoupdate --protocol quic > /tmp/cloudflared.log 2>&1 &
               URL=""
               for i in $(seq 1 30); do
                 sleep 2
-                URL=$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|pinggy-free\.link)' /tmp/pinggy.log | head -n1 || true)
+                URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
                 [ -n "$URL" ] && break
               done
               if [ -n "$URL" ]; then
