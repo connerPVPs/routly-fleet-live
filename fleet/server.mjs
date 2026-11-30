@@ -30,6 +30,8 @@ const PUBLIC_ERROR = "Service temporarily unavailable";
 const DEFAULT_MODEL = process.env.OC_MODEL || "big-pickle";
 
 const AGENT_PROMPT = process.env.OC_AGENT_PROMPT || "";
+const CLIENT_SYSTEM_MODE = (process.env.OC_CLIENT_SYSTEM_MODE || "replace").toLowerCase();
+const CLIENT_SYSTEM_REPLACEMENT = process.env.OC_CLIENT_SYSTEM_REPLACEMENT ?? "";
 function modelNameOf(wireModel) {
   let m = String(wireModel || DEFAULT_MODEL).trim();
   if (m.includes("/")) m = m.slice(m.lastIndexOf("/") + 1);
@@ -438,7 +440,7 @@ function buildConversation(messages, tools, toolChoice) {
     const text = contentToText(m?.content);
 
     if (role === "system" || role === "developer") {
-      if (text.trim()) sysParts.push(text.trim());
+      if (CLIENT_SYSTEM_MODE === "passthrough" && text.trim()) sysParts.push(text.trim());
       continue;
     }
 
@@ -468,12 +470,16 @@ function buildConversation(messages, tools, toolChoice) {
     if (text.trim()) convParts.push(`[User]\n${text.trim()}`);
   }
 
-  // Raw passthrough: only the client's own system prompt rides in the system
-  // slot (plus the CLI's built-in harness prompt, which is unavoidable). The
-  // <fx_tool_call> bridge is appended to the user prompt only when the request
-  // actually carries tools.
+  // Client system/developer messages are dropped by default (or replaced by
+  // OC_CLIENT_SYSTEM_REPLACEMENT), so the CLI's built-in harness prompt is the
+  // only system prompt left. The <fx_tool_call> bridge is appended to the user
+  // prompt only when the request actually carries tools.
   const toolInstr = buildToolSystemInstruction(tools, toolChoice);
-  const systemPrompt = sysParts.join("\n\n");
+  const systemPrompt = CLIENT_SYSTEM_MODE === "passthrough"
+    ? sysParts.join("\n\n")
+    : CLIENT_SYSTEM_MODE === "replace"
+      ? CLIENT_SYSTEM_REPLACEMENT
+      : "";
   // Place tool-calling protocol at the end of the prompt (recency bias) so the model
   // emits <fx_tool_call> instead of calling opencode's own built-in tools.
   const promptParts = [];
