@@ -1,0 +1,212 @@
+name: Fleet Live (1 master + 4 workers)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_min:
+        description: "How long the fleet stays up (max 350 minutes)"
+        default: "350"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-live
+  cancel-in-progress: false
+
+env:
+  MASTER_URL: "http://bore.pub:20003"
+  PUBLIC_BASE: "https://4001-agq4alrarlf6s6xhwpxatcx63y.instabox.tech"
+  OC_VERSION: "1.19.6"
+
+jobs:
+  master:
+    name: master
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Record window
+        run: |
+          DUR="${{ inputs.duration_min }}"
+          [ -z "$DUR" ] && DUR=350
+          [ "$DUR" -gt 350 ] && DUR=350
+          echo "FLEET_DURATION_MIN=$DUR" >> "$GITHUB_ENV"
+          echo "FLEET_END_AT=$(( $(date +%s) + DUR * 60 ))" >> "$GITHUB_ENV"
+          echo "window: ${DUR}m"
+
+      - name: Start master
+        run: |
+          cd fleet
+          setsid node master.mjs > master.log 2>&1 < /dev/null &
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8443/api/stats > /dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8443/api/stats
+          echo
+          head -20 master.log
+
+      - name: Install bore
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C "$HOME/bin" bore
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/bore" --version
+
+      - name: Expose master on stable bore port 20003
+        run: |
+          for i in $(seq 1 15); do
+            nohup bore local 8443 --to bore.pub --port 20003 > /tmp/bore.log 2>&1 &
+            sleep 3
+            if grep -q 'bore\.pub:20003' /tmp/bore.log; then
+              echo "master public tunnel: http://bore.pub:20003"
+              break
+            fi
+            pkill -x bore 2>/dev/null || true
+            sleep 2
+          done
+          grep -q 'bore\.pub:20003' /tmp/bore.log || { cat /tmp/bore.log; exit 1; }
+          curl -fsS --max-time 30 "$MASTER_URL/api/stats"
+
+      - name: Verify Instabox public entrypoint
+        run: |
+          for i in $(seq 1 20); do
+            CODE=$(curl -sS -o /tmp/public-stats.json -w '%{http_code}' --max-time 10 "$PUBLIC_BASE/api/stats" || echo 000)
+            echo "instabox stats probe: HTTP $CODE"
+            [ "$CODE" = "200" ] && break
+            sleep 3
+          done
+          [ "$CODE" = "200" ] || { echo "::error::Instabox public path is not reaching the master"; exit 1; }
+          echo "public base: $PUBLIC_BASE"
+          echo "model endpoint: $PUBLIC_BASE/v1"
+
+      - name: Stay alive
+        run: |
+          LEFT=$(( FLEET_END_AT - $(date +%s) - 45 ))
+          [ "$LEFT" -gt 0 ] && sleep "$LEFT" || true
+          echo "master window ended"
+
+      - name: Master log
+        if: always()
+        run: tail -80 fleet/master.log 2>/dev/null || true
+
+  worker:
+    name: worker-${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Record window
+        run: |
+          DUR="${{ inputs.duration_min }}"
+          [ -z "$DUR" ] && DUR=350
+          [ "$DUR" -gt 350 ] && DUR=350
+          echo "NODE_DURATION_MIN=$DUR" >> "$GITHUB_ENV"
+          echo "NODE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+          echo "NODE_END_AT=$(( $(date +%s) + DUR * 60 ))" >> "$GITHUB_ENV"
+          echo "node lifetime: ${DUR}m"
+
+      - name: Install opencode CLI
+        run: |
+          mkdir -p "$HOME/.opencode/bin"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/anomalyco/opencode/releases/download/v${OC_VERSION}/opencode-linux-x64.tar.gz" \
+            | tar -xz -C "$HOME/.opencode/bin" opencode
+          chmod +x "$HOME/.opencode/bin/opencode"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          "$HOME/.opencode/bin/opencode" --version
+
+      - name: Install bore
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C "$HOME/bin" bore
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/bore" --version
+
+      - name: Start gateway pool
+        env:
+          OC_POOL_SIZE: "4"
+          OC_MAX_PER_INSTANCE: "1"
+          OC_QUEUE_MAX: "1000"
+          OC_STALL_MS: "330000"
+          OC_TIMEOUT_MS: "300000"
+          OC_MAX_REQ_PER_CHILD: "120"
+        run: |
+          cd fleet
+          setsid node server.mjs > gateway.log 2>&1 < /dev/null &
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8787/health > /dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8787/health
+          echo
+          head -20 gateway.log
+
+      - name: Expose worker via bore
+        id: expose
+        run: |
+          for i in $(seq 1 15); do
+            nohup bore local 8787 --to bore.pub > /tmp/bore.log 2>&1 &
+            sleep 3
+            PORT=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -n1 | cut -d: -f2 || true)
+            [ -n "$PORT" ] && break
+            pkill -x bore 2>/dev/null || true
+            sleep 1
+          done
+          [ -n "${PORT:-}" ] || { cat /tmp/bore.log; exit 1; }
+          echo "node_url=http://bore.pub:$PORT" >> "$GITHUB_OUTPUT"
+          echo "worker public URL: http://bore.pub:$PORT"
+
+      - name: Wait for master
+        run: |
+          for i in $(seq 1 60); do
+            CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$MASTER_URL/api/stats" || echo 000)
+            echo "master probe: HTTP $CODE"
+            [ "$CODE" = "200" ] && break
+            sleep 3
+          done
+          [ "$CODE" = "200" ] || { echo "::error::master did not become reachable"; exit 1; }
+
+      - name: Register and heartbeat
+        env:
+          MASTER_URL: ${{ env.MASTER_URL }}
+          NODE_ID: node-${{ matrix.node }}
+          NODE_PUBLIC_URL: ${{ steps.expose.outputs.node_url }}
+        run: |
+          setsid node fleet/node-agent.mjs > agent.log 2>&1 < /dev/null &
+          sleep 5
+          cat agent.log
+
+      - name: Stay alive
+        run: |
+          LEFT=$(( NODE_END_AT - $(date +%s) - 240 ))
+          if [ "$LEFT" -gt 0 ]; then
+            while [ "$LEFT" -gt 0 ]; do
+              sleep 30 &
+              wait $! 2>/dev/null || true
+              LEFT=$(( NODE_END_AT - $(date +%s) - 240 ))
+            done
+          fi
+          echo "worker window ended"
+
+      - name: Worker log
+        if: always()
+        run: tail -40 fleet/gateway.log fleet/agent.log 2>/dev/null || true
