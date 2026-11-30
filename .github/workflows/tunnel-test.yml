@@ -1,0 +1,38 @@
+name: tunnel-test
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Test cloudflared protocols
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL --retry 2 -o "$HOME/bin/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x "$HOME/bin/cloudflared"
+          python3 -m http.server 8080 > /tmp/http.log 2>&1 &
+          for PROTO in quic http2; do
+            echo "=== $PROTO ==="
+            "$HOME/bin/cloudflared" tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol "$PROTO" > "/tmp/cf-$PROTO.log" 2>&1 &
+            CF=$!
+            URL=""
+            for i in $(seq 1 40); do
+              sleep 2
+              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "/tmp/cf-$PROTO.log" | head -n1 || true)
+              [ -n "$URL" ] && break
+            done
+            echo "url=$URL"
+            if [ -n "$URL" ]; then
+              for j in $(seq 1 10); do
+                CODE=$(curl -sS -o /tmp/cf-body -w '%{http_code}' --max-time 10 "$URL/" || echo 000)
+                echo "curl $j -> $CODE"
+                [ "$CODE" = 200 ] && break
+                sleep 3
+              done
+              head -c 80 /tmp/cf-body || true; echo
+            fi
+            tail -30 "/tmp/cf-$PROTO.log"
+            kill $CF 2>/dev/null || true
+            sleep 5
+          done
