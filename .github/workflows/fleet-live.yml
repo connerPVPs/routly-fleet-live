@@ -70,7 +70,7 @@ jobs:
           URL=""
           for i in $(seq 1 30); do
             if ! pgrep -f 'cloudflared tunnel --url' >/dev/null; then
-              nohup "$CF" tunnel --url http://127.0.0.1:8443 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+              nohup "$CF" tunnel --url http://127.0.0.1:8443 --no-autoupdate --protocol http2 > /tmp/cloudflared.log 2>&1 &
             fi
             sleep 2
             URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
@@ -104,7 +104,7 @@ jobs:
           while [ "$(date +%s)" -lt "$FLEET_END_AT" ]; do
             if ! pgrep -f 'cloudflared tunnel --url' >/dev/null; then
               echo "master cloudflared down; restarting"
-              nohup "$HOME/bin/cloudflared" tunnel --url http://127.0.0.1:8443 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+              nohup "$HOME/bin/cloudflared" tunnel --url http://127.0.0.1:8443 --no-autoupdate --protocol http2 > /tmp/cloudflared.log 2>&1 &
               URL=""
               for i in $(seq 1 30); do
                 sleep 2
@@ -195,7 +195,7 @@ jobs:
           URL=""
           for i in $(seq 1 30); do
             if ! pgrep -f 'cloudflared tunnel --url' >/dev/null; then
-              nohup "$CF" tunnel --url http://127.0.0.1:8787 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+              nohup "$CF" tunnel --url http://127.0.0.1:8787 --no-autoupdate --protocol http2 > /tmp/cloudflared.log 2>&1 &
             fi
             sleep 2
             URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
@@ -238,7 +238,7 @@ jobs:
               echo "worker tunnel down; re-exposing"
               pkill -f 'cloudflared tunnel --url' 2>/dev/null || true
               sleep 2
-              nohup "$HOME/bin/cloudflared" tunnel --url http://127.0.0.1:8787 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+              nohup "$HOME/bin/cloudflared" tunnel --url http://127.0.0.1:8787 --no-autoupdate --protocol http2 > /tmp/cloudflared.log 2>&1 &
               URL=""
               for i in $(seq 1 30); do
                 sleep 2
