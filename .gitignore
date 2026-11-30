@@ -1,0 +1,9 @@
+node_modules/
+*.log
+.env
+.env.*
+*.key
+*accounts*.json
+*token*
+opencode.db*
+.secrets/
