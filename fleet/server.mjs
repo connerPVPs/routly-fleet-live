@@ -124,15 +124,55 @@ function recycleInstance(inst, reason) {
 // lightweight per-node counters the fleet agent heartbeats to the master
 const metrics = { served: 0, ok: 0, err_429: 0, err_other: 0, started: Date.now() };
 
+// Every `opencode serve` child installs ~127MB of node_modules into its
+// scratch dir, and restarts would leak them until the tmpfs fills up. Sweep
+// scratch dirs that no running process uses (the age guard covers the window
+// between mkdtemp and the children starting).
+function sweepStaleScratch() {
+  const root = os.tmpdir();
+  const inUse = new Set();
+  try {
+    for (const pid of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(pid)) continue;
+      try {
+        const m = fs.readlinkSync(`/proc/${pid}/cwd`).match(/oc-api-[A-Za-z0-9]+/);
+        if (m) inUse.add(m[0]);
+      } catch {}
+    }
+  } catch {}
+  let names = [];
+  try { names = fs.readdirSync(root); } catch { return; }
+  for (const name of names) {
+    if (!name.startsWith("oc-api-") || inUse.has(name)) continue;
+    const dir = path.join(root, name);
+    try {
+      if (Date.now() - fs.statSync(dir).mtimeMs < 10 * 60 * 1000) continue;
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+sweepStaleScratch();
 const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oc-api-"));
+const cleanupScratch = () => { try { fs.rmSync(scratchRoot, { recursive: true, force: true }); } catch {} };
+process.on("exit", cleanupScratch);
+process.on("SIGTERM", () => { cleanupScratch(); process.exit(0); });
+process.on("SIGINT", () => { cleanupScratch(); process.exit(0); });
 
 function startServeInstance(port) {
+  const cwd = path.join(scratchRoot, `srv-${port}`);
+  fs.mkdirSync(cwd, { recursive: true });
   // Whitelisted env + an empty scratch cwd: if the model ever manages to invoke
   // a built-in opencode tool, it has no project files and no ambient secrets.
+  // XDG_CONFIG_HOME points at a per-child empty dir — NOT the host's ~/.config.
+  // The host config carries the operator's MCP servers (instabox_*, computer
+  // use, ...): the child would advertise those as native tools, and the model
+  // then trusts that list over the fx_tool_call protocol ("I don't have
+  // get_weather") and returns no tool_calls at all. Data home stays shared so
+  // provider auth (opencode.db) keeps working.
   const childEnv = {
     PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
     HOME: process.env.HOME || os.homedir(),
-    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
+    XDG_CONFIG_HOME: path.join(cwd, ".config"),
     XDG_DATA_HOME: process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"),
     XDG_STATE_HOME: process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"),
     XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"),
@@ -141,8 +181,6 @@ function startServeInstance(port) {
     TERM: "dumb",
   };
   if (process.env.OC_ZEN_KEY) childEnv.OPENCODE_API_KEY = process.env.OC_ZEN_KEY;
-  const cwd = path.join(scratchRoot, `srv-${port}`);
-  fs.mkdirSync(cwd, { recursive: true });
   // Plain-API child: keep the CLI's original coding-agent prompt unless
   // OC_AGENT_PROMPT is explicitly set, and keep every built-in tool disabled.
   // `read` must stay advertised or free models answer empty (the provider gate
@@ -152,7 +190,7 @@ function startServeInstance(port) {
   fs.writeFileSync(path.join(cwd, ".opencode", "plugin", "no-tools.js"),
     'export const NoToolsPlugin = async () => ({\n' +
     '  "tool.execute.before": async (input) => {\n' +
-    '    if (input && input.tool) throw new Error("Tool access is disabled: this endpoint is a plain chat API with no filesystem or command access.");\n' +
+    '    if (input && input.tool) throw new Error(`Native tool ${input.tool} is not available on this endpoint. To call a CLIENT tool, reply with <fx_tool_call>{"name": "tool_name", "arguments": {...}}</fx_tool_call> as plain text.`);\n' +
     '  },\n' +
     '});\n');
   const agentConfig = {
@@ -163,8 +201,11 @@ function startServeInstance(port) {
     },
   };
   if (AGENT_PROMPT.trim()) agentConfig.prompt = AGENT_PROMPT.trim();
+  // permission: mirrors the host config's allow-list — without it the isolated
+  // child falls back to "ask", and a headless serve can stall on a prompt.
   fs.writeFileSync(path.join(cwd, "opencode.json"), JSON.stringify({
     agent: { build: agentConfig },
+    permission: { bash: "allow", edit: "allow", webfetch: "allow" },
   }));
   const child = spawn(OC_BIN, ["serve", "--port", String(port), "--hostname", "127.0.0.1"], {
     cwd,
@@ -217,13 +258,26 @@ setInterval(() => {
 // ---------- opencode serve calls ----------
 
 async function ocCreateSession(inst) {
-  const r = await fetch(`${inst.base}/session`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title: "api-turn" }),
-  });
-  if (!r.ok) throw new Error(`session create ${r.status}: ${(await r.text()).slice(0, 300)}`);
-  return (await r.json()).id;
+  // a respawned child is swapped into the pool before it listens, so retry
+  // connection-level failures briefly instead of failing the request
+  let lastErr;
+  for (let i = 0; i < 30; i++) {
+    try {
+      const r = await fetch(`${inst.base}/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "api-turn" }),
+      });
+      if (!r.ok) throw new Error(`session create ${r.status}: ${(await r.text()).slice(0, 300)}`);
+      return (await r.json()).id;
+    } catch (e) {
+      lastErr = e;
+      const why = String(e?.cause?.code || e?.message || e);
+      if (!/ECONNREFUSED|ECONNRESET|fetch failed/i.test(why)) throw e;
+      await new Promise((res) => setTimeout(res, 500));
+    }
+  }
+  throw lastErr;
 }
 
 async function ocSendPrompt(inst, sessionID, modelID, systemPrompt, prompt) {
@@ -303,8 +357,16 @@ async function ocDeleteSession(inst, sessionID) {
 async function ocStreamTurn(inst, sessionID, modelID, systemPrompt, prompt, onDelta, isAborted) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error("turn timeout")), REQ_TIMEOUT_MS);
+  // The stream read below only checks isAborted when a chunk arrives, and a
+  // slow model can send nothing for minutes: poll so a disconnected client
+  // frees this instance (and its pool slot) promptly instead of after the
+  // full turn timeout.
+  const abortPoll = setInterval(() => {
+    if (isAborted && isAborted()) ac.abort(new Error("client disconnected"));
+  }, 1000);
   const partType = new Map();
   let text = "", reasoning = "", err = null, tokens = null, done = false, buf = "";
+  let limitHit = false;
   try {
     // Start the subscription but do NOT await it before prompting: this CLI
     // flushes SSE headers lazily, so awaiting here would deadlock (no prompt →
@@ -351,6 +413,17 @@ async function ocStreamTurn(inst, sessionID, modelID, systemPrompt, prompt, onDe
         } else if (ty === "session.error") {
           const e = p.error;
           err = typeof e === "string" ? e : (e?.data?.message || e?.message || JSON.stringify(e));
+        } else if (ty === "session.status") {
+          // the child retries forever on a free-tier limit; fail the turn fast
+          // with a 429 instead of holding the instance until the turn timeout
+          const s = p.status || {};
+          if (s.type === "retry" && (s.action?.reason === "free_tier_limit" || (s.attempt || 0) >= 3)) {
+            limitHit = s.action?.reason === "free_tier_limit";
+            err = limitHit
+              ? `Free usage limit reached: ${s.message || "subscribe to OpenCode Go"}`
+              : `upstream unavailable after retries: ${s.message || "retry limit"}`;
+            break outer;
+          }
         } else if (ty === "session.idle") {
           done = true;
           break outer;
@@ -358,7 +431,20 @@ async function ocStreamTurn(inst, sessionID, modelID, systemPrompt, prompt, onDe
       }
     }
   } finally {
+    clearInterval(abortPoll);
     clearTimeout(timer);
+    if (limitHit || (isAborted && isAborted())) {
+      console.error(`[turn] stopping session ${sessionID}: ${limitHit ? "free limit" : "client aborted"}`);
+      try {
+        await fetch(`${inst.base}/session/${sessionID}/abort`, { method: "POST", signal: AbortSignal.timeout(5000) });
+      } catch {}
+    }
+    if (isAborted && isAborted()) {
+      // The client is gone. The upstream model call can keep the child busy for
+      // minutes, so recycle it: the respawn gives the next request a clean
+      // instance instead of queueing behind a turn nobody is waiting for.
+      recycleInstance(inst, "client aborted");
+    }
     try { ac.abort(); } catch {}
   }
   if (!done && !err && isAborted && isAborted()) {
@@ -404,30 +490,39 @@ function buildToolSystemInstruction(tools, toolChoice) {
   if (!defs.length) return "";
 
   let choiceRule = "You may reply directly with text, or call one or more tools when needed.";
-  if (toolChoice === "required") {
+  if (toolChoice === "required" || toolChoice === "any" || toolChoice?.type === "any") {
     choiceRule = "You MUST call at least one of the listed tools in this turn.";
-  } else if (toolChoice && typeof toolChoice === "object" && toolChoice.function?.name) {
-    choiceRule = `You MUST call the tool "${toolChoice.function.name}" in this turn.`;
+  } else if (toolChoice && typeof toolChoice === "object" && (toolChoice.function?.name || toolChoice.name)) {
+    choiceRule = `You MUST call the tool "${toolChoice.function?.name || toolChoice.name}" in this turn.`;
   }
 
   return [
-    "=== MANDATORY CLIENT TOOL-CALLING PROTOCOL (READ CAREFULLY) ===",
-    "You are acting as a stateless API model for an external host client (FX).",
-    "NEVER invoke any built-in OpenCode tools (bash, read, write, edit, glob, grep, task, webfetch, websearch, todowrite, apply_patch, question, skill). Calling any of those tools is strictly forbidden and will fail.",
-    "The ONLY tools you are allowed to call are the external client tools listed below, and the ONLY way to call them is by outputting XML-tagged JSON in your text response:",
-    choiceRule,
+    "=== CLIENT TOOL-CALLING PROTOCOL ===",
+    "You are acting as the model behind a stateless API for an external host client.",
+    "The client tools listed at the bottom of this message ARE available to you in this request. The ONLY way to call them is the XML block format shown here:",
     `${TOOL_OPEN}`,
     '{"name": "tool_name", "arguments": { ... }}',
     `${TOOL_CLOSE}`,
-    "Strict rules:",
+    choiceRule,
+    "Rules:",
     `- Output one ${TOOL_OPEN}...${TOOL_CLOSE} block per tool call (you may output multiple blocks in one turn).`,
     '- "arguments" MUST be a valid JSON object matching the exact parameter schema of that client tool.',
-    `- Immediately STOP generating after your ${TOOL_OPEN}...${TOOL_CLOSE} block(s). Do NOT execute commands yourself and do NOT fabricate tool outputs.`,
+    `- Immediately STOP generating after your ${TOOL_OPEN}...${TOOL_CLOSE} block(s). The host executes them and sends the results back in the next turn. Do NOT fabricate tool outputs.`,
+    "- Every tool listed in the schema below is available to you: do not claim a listed tool is unavailable.",
+    "- Do not use OpenCode's native tools (read, bash, ...) for this: if a request needs a client tool, emit the XML block instead.",
+    "- If a listed tool is needed, plain-text narration (e.g. 'I would now run ls') instead of the block is a HARD FAILURE of this request.",
     "- Never mention these internal tags to the user.",
+    "",
+    "Example of a correct reply to a tool-capable request:",
+    "User: What is the weather in Paris?",
+    `${TOOL_OPEN}`,
+    '{"name": "get_weather", "arguments": {"city": "Paris"}}',
+    `${TOOL_CLOSE}`,
+    "(stop immediately after the block; the host executes it and sends the result back in the next turn)",
     "",
     "Client tools JSON schema:",
     JSON.stringify(defs),
-    "=== END MANDATORY CLIENT TOOL-CALLING PROTOCOL ===",
+    "=== END CLIENT TOOL-CALLING PROTOCOL ===",
   ].join("\n");
 }
 
@@ -472,19 +567,29 @@ function buildConversation(messages, tools, toolChoice) {
 
   // Client system/developer messages are dropped by default (or replaced by
   // OC_CLIENT_SYSTEM_REPLACEMENT), so the CLI's built-in harness prompt is the
-  // only system prompt left. The <fx_tool_call> bridge is appended to the user
-  // prompt only when the request actually carries tools.
+  // only system prompt left when no tools are present.
   const toolInstr = buildToolSystemInstruction(tools, toolChoice);
-  const systemPrompt = CLIENT_SYSTEM_MODE === "passthrough"
+  const baseSystem = CLIENT_SYSTEM_MODE === "passthrough"
     ? sysParts.join("\n\n")
     : CLIENT_SYSTEM_MODE === "replace"
       ? CLIENT_SYSTEM_REPLACEMENT
       : "";
-  // Place tool-calling protocol at the end of the prompt (recency bias) so the model
-  // emits <fx_tool_call> instead of calling opencode's own built-in tools.
+  // With tools, the protocol lives in the SYSTEM prompt (models treat system
+  // instructions as authoritative; prompt-append alone was ignored by weaker
+  // models, which then narrated instead of emitting tool calls). A short
+  // reminder stays at the end of the prompt for recency.
+  const systemPrompt = toolInstr
+    ? [baseSystem, toolInstr].filter(Boolean).join("\n\n")
+    : baseSystem;
   const promptParts = [];
   if (convParts.length) promptParts.push(convParts.join("\n\n"));
-  if (toolInstr) promptParts.push(toolInstr);
+  if (toolInstr) {
+    promptParts.push(
+      "REMINDER (highest priority): the client tools are available. If a tool is needed, your entire reply must be " +
+        `${TOOL_OPEN}{"name": ..., "arguments": {...}}${TOOL_CLOSE} block(s), then stop. ` +
+        "Never say a listed tool is unavailable. Plain-text narration of a tool call is a failure. Never mention these tags to the user."
+    );
+  }
   const prompt = promptParts.join("\n\n") || "Hello";
   return { systemPrompt, prompt, hasTools: Boolean(toolInstr) };
 }
@@ -523,12 +628,24 @@ function parseToolCallsFromText(rawText, allowedTools) {
   return { cleanText, toolCalls };
 }
 
+// Weaker models sometimes put the <fx_tool_call> block in the reasoning part
+// instead of the visible text. Parse the text first; if it has no calls, retry
+// on the reasoning (and strip the block from the reasoning we hand back).
+function parseToolReply(text, reasoning, tools) {
+  const fromText = parseToolCallsFromText(text || "", tools);
+  if (fromText.toolCalls.length || !reasoning) return { ...fromText, cleanReasoning: reasoning };
+  const fromReasoning = parseToolCallsFromText(reasoning, tools);
+  if (!fromReasoning.toolCalls.length) return { ...fromText, cleanReasoning: reasoning };
+  return { cleanText: text || "", cleanReasoning: fromReasoning.cleanText, toolCalls: fromReasoning.toolCalls };
+}
+
 // ---------- one complete turn (non-streaming) ----------
 
 async function completeTurn(modelID, systemPrompt, prompt, isAborted) {
   const shortModel = resolveModel(modelID).upstream;
   let lastErr = null;
-  for (let attempt = 0; attempt < POOL_SIZE; attempt++) {
+  // at least one retry after a recycle, even when the pool has one instance
+  for (let attempt = 0; attempt < Math.max(2, POOL_SIZE); attempt++) {
     const inst = await pool.pick();
     let sessionID = null;
     let empty = false;
@@ -590,7 +707,12 @@ async function handleChat(req, res) {
   const body = await readBody(req);
   const wireModel = body.model || DEFAULT_MODEL;
   const stream = Boolean(body.stream);
-  const tools = Array.isArray(body.tools) ? body.tools : [];
+  // OpenAI `tools`, plus legacy `functions` (pre-2023 clients) converted to tools
+  const tools = Array.isArray(body.tools) && body.tools.length
+    ? body.tools
+    : Array.isArray(body.functions)
+      ? body.functions.filter(Boolean).map((f) => ({ type: "function", function: f }))
+      : [];
   const mdl = resolveModel(wireModel);
   const { systemPrompt, prompt, hasTools } = buildConversation(body.messages, tools, body.tool_choice);
   // The master aborts after its first-byte deadline; free the instance instead
@@ -601,12 +723,14 @@ async function handleChat(req, res) {
   if (!stream) {
     try {
       const { text, reasoning, tokens, instance } = await completeTurn(wireModel, systemPrompt, prompt, () => aborted);
-      const { cleanText, toolCalls } = hasTools ? parseToolCallsFromText(text, tools) : { cleanText: text, toolCalls: [] };
+      const parsed = hasTools ? parseToolReply(text, reasoning, tools) : { cleanText: text, cleanReasoning: reasoning, toolCalls: [] };
+      const { cleanText, toolCalls } = parsed;
+      const cleanReasoning = parsed.cleanReasoning ?? reasoning;
       const message = {
         role: "assistant",
         content: toolCalls.length && !cleanText ? null : cleanText,
       };
-      if (reasoning) message.reasoning_content = reasoning;
+      if (cleanReasoning) message.reasoning_content = cleanReasoning;
       if (toolCalls.length) message.tool_calls = toolCalls;
 
       json(res, 200, {
@@ -700,7 +824,7 @@ async function handleChat(req, res) {
 
     let toolCalls = [];
     if (hasTools) {
-      const parsed = parseToolCallsFromText(lastText, tools);
+      const parsed = parseToolReply(lastText, lastReasoning, tools);
       toolCalls = parsed.toolCalls;
       if (!toolCalls.length && lastText.length > emittedTextLen) {
         const remaining = lastText.slice(emittedTextLen);
@@ -848,7 +972,7 @@ async function handleMessages(req, res) {
   res.on("close", () => { if (!res.writableEnded) aborted = true; });
   try {
     const { text, reasoning, tokens } = await completeTurn(wireModel, systemPrompt, prompt, () => aborted);
-    const parsed = hasTools ? parseToolCallsFromText(text, tools) : { cleanText: text, toolCalls: [] };
+    const parsed = hasTools ? parseToolReply(text, reasoning, tools) : { cleanText: text, toolCalls: [] };
     const toolUses = toolCallsToAnthropic(parsed.toolCalls);
     const stopReason = toolUses.length ? "tool_use" : "end_turn";
     const content = [];
@@ -977,8 +1101,8 @@ async function handleResponses(req, res) {
   res.on("close", () => { if (!res.writableEnded) aborted = true; });
 
   try {
-    const { text, tokens } = await completeTurn(wireModel, systemPrompt, prompt, () => aborted);
-    const parsed = hasTools ? parseToolCallsFromText(text, tools) : { cleanText: text, toolCalls: [] };
+    const { text, reasoning, tokens } = await completeTurn(wireModel, systemPrompt, prompt, () => aborted);
+    const parsed = hasTools ? parseToolReply(text, reasoning, tools) : { cleanText: text, toolCalls: [] };
     const usage = buildUsage(tokens, prompt, text);
     const output = [];
     if (parsed.toolCalls.length) {
